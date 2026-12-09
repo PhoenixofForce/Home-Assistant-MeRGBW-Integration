@@ -36,14 +36,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: MeRGBWConfigEntry) -> bo
     if ble_device is None:
         raise ConfigEntryNotReady(f"MeRGBW device {address} not found (no connectable proxy in range?)")
 
-    device = MeRGBWDevice(ble_device, get_profile(entry), get_idle_timeout(entry))
+    @callback
+    def _last_seen() -> float | None:
+        info = bluetooth.async_last_service_info(hass, address.upper(), connectable=True)
+        return info.time if info is not None else None
+
+    device = MeRGBWDevice(ble_device, get_profile(entry), get_idle_timeout(entry), _last_seen)
 
     @callback
     def _async_update_ble(
         service_info: bluetooth.BluetoothServiceInfoBleak,
         change: bluetooth.BluetoothChange,
     ) -> None:
-        device.set_ble_device(service_info.device)
+        device.on_advertisement(service_info.device)
 
     entry.async_on_unload(
         bluetooth.async_register_callback(

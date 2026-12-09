@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -47,8 +48,16 @@ class MeRGBWDevice:
     after ``idle_timeout`` seconds without traffic (0 = keep forever).
     """
 
-    def __init__(self, ble_device: BLEDevice, profile: str, idle_timeout: int) -> None:
+    def __init__(
+        self,
+        ble_device: BLEDevice,
+        profile: str,
+        idle_timeout: int,
+        last_seen: Callable[[], float | None],
+    ) -> None:
         self._ble_device = ble_device
+        # Monotonic time of the last advertisement (None = never seen).
+        self._last_seen = last_seen
         self.profile = profile
         self._idle_timeout = idle_timeout
         self._client: BleakClientWithServiceCache | None = None
@@ -58,6 +67,12 @@ class MeRGBWDevice:
         self._idle_timer: asyncio.TimerHandle | None = None
         self._idle_task: asyncio.Task | None = None
         self._reconnect_task: asyncio.Task | None = None
+        # Set whenever the device advertises. A connected device does not
+        # advertise, so an advertisement means "connectable right now".
+        self._advertised = asyncio.Event()
+        # Incremented per connection, so a late disconnect callback of an old
+        # connection is recognised without relying on object identity.
+        self._conn_id = 0
         self._closing = False
         self._listeners: list[Callable[[], None]] = []
         self.state = LightState()
@@ -80,8 +95,12 @@ class MeRGBWDevice:
     def keeps_connection(self) -> bool:
         return self._idle_timeout == 0
 
-    def set_ble_device(self, ble_device: BLEDevice) -> None:
+    def on_advertisement(self, ble_device: BLEDevice) -> None:
+        """The device advertised: it is not connected and can be reached."""
         self._ble_device = ble_device
+        self._advertised.set()
+        if not self.is_connected:
+            self.start_keepalive()
 
     def add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
         """Called whenever a status notification changed the state."""
@@ -91,6 +110,16 @@ class MeRGBWDevice:
     async def update(self) -> None:
         # The reply is applied to self.state in _on_notify.
         await self._send(protocol.status_query(), wait_reply=True)
+
+    async def poll(self) -> None:
+        """Periodic status query.
+
+        With a kept connection, polling never connects by itself: that is
+        the job of the advertisement-driven reconnect loop.
+        """
+        if self.keeps_connection and not self.is_connected:
+            return
+        await self.update()
 
     async def turn_on(self) -> None:
         await self._send(protocol.power(True))
@@ -130,19 +159,56 @@ class MeRGBWDevice:
             self._reconnect_task = asyncio.get_running_loop().create_task(self._reconnect_loop())
 
     async def _reconnect_loop(self) -> None:
-        for delay in (0, 2, 5, 10, 30, *([60] * 1000)):
-            await asyncio.sleep(delay)
+        """Reconnect, but only after the device was seen advertising.
+
+        Blind retries while the device is unreachable (off, out of range or
+        still linked to someone else) only block proxy slots and can leave
+        half-open connections on the proxy.
+        """
+        backoff = iter((2, 5, 10, *([30] * 100000)))
+        since: float | None = None  # first attempt may use the known advert
+        while True:
+            await self._wait_for_advertisement(since)
             if self._closing:
                 return
+            since = time.monotonic()
             async with self._lock:
                 if self.is_connected:
                     return
                 try:
                     await self._connect()
-                    return
+                    break
                 except (*BLEAK_RETRY_EXCEPTIONS, TimeoutError) as err:
-                    _LOGGER.debug("%s: background connect failed, retry in a bit: %s", self.name, err)
+                    _LOGGER.debug("%s: background connect failed: %s", self.name, err)
                     await self._disconnect()
+            await asyncio.sleep(next(backoff))
+        # Connected: fetch the current state right away.
+        try:
+            await self.update()
+        except (*BLEAK_RETRY_EXCEPTIONS, TimeoutError) as err:
+            _LOGGER.debug("%s: status after connect failed: %s", self.name, err)
+        for listener in list(self._listeners):
+            listener()
+
+    async def _wait_for_advertisement(self, since: float | None) -> None:
+        """Wait until the device advertised after ``since`` (monotonic time).
+
+        HA does not call advertisement callbacks for unchanged adverts, so
+        the event is only a fast path; the last-seen time is authoritative.
+        """
+        logged = False
+        while not self._closing:
+            seen = self._last_seen()
+            if seen is not None and (since is None or seen > since):
+                return
+            if not logged:
+                _LOGGER.debug("%s: waiting for an advertisement before connecting", self.name)
+                logged = True
+            self._advertised.clear()
+            try:
+                await asyncio.wait_for(self._advertised.wait(), 5)
+            except TimeoutError:
+                pass
 
     # --------------------------------------------------------------- internal
 
@@ -160,6 +226,8 @@ class MeRGBWDevice:
             if cmd in _LATEST_WINS and self._latest.get(cmd) is not frame:
                 _LOGGER.debug("%s: skip outdated %s", self.name, frame.hex(" "))
                 return None
+            if self._client is not None and not self._client.is_connected:
+                await self._disconnect()  # link dropped without a callback
             if self.is_connected:
                 try:
                     return await self._write(frame, wait_reply)
@@ -180,11 +248,13 @@ class MeRGBWDevice:
         source = details.get("source") if isinstance(details, dict) else None
         _LOGGER.debug("%s: connecting (last advertisement via %s)", self.name, source or "local adapter")
         started = asyncio.get_running_loop().time()
+        self._conn_id += 1
+        conn_id = self._conn_id
         client = await establish_connection(
             BleakClientWithServiceCache,
             self._ble_device,
             self.name,
-            disconnected_callback=self._on_disconnected,
+            disconnected_callback=lambda _client: self._on_disconnected(conn_id),
             max_attempts=CONNECT_ATTEMPTS,
             ble_device_callback=lambda: self._ble_device,
         )
@@ -248,15 +318,18 @@ class MeRGBWDevice:
                 for listener in list(self._listeners):
                     listener()
 
-    def _on_disconnected(self, client) -> None:
-        if client is not self._client:
-            return  # an old client we already replaced or dropped
-        _LOGGER.debug("%s: disconnected", self.name)
+    def _on_disconnected(self, conn_id: int) -> None:
+        if conn_id != self._conn_id or self._client is None:
+            return  # an old connection, or one we closed ourselves
+        _LOGGER.debug("%s: connection lost", self.name)
         self._client = None
         self._cancel_idle_timer()
+        for listener in list(self._listeners):
+            listener()
         self.start_keepalive()
 
     async def _disconnect(self) -> None:
+        self._conn_id += 1  # ignore the callback of this intentional disconnect
         self._cancel_idle_timer()
         client, self._client = self._client, None
         if client is not None:

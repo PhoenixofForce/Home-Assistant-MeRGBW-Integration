@@ -71,12 +71,14 @@ class MeRGBWLight(LightEntity):
         )
         self.async_on_remove(async_track_time_interval(self.hass, self._async_poll, interval))
         # Connect + first status fetch in the background, never during setup.
+        # With a kept connection the reconnect loop fetches the status itself.
         self._device.start_keepalive()
-        self.hass.async_create_background_task(self._async_poll(), f"mergbw poll {self._device.address}")
+        if not self._device.keeps_connection:
+            self.hass.async_create_background_task(self._async_poll(), f"mergbw poll {self._device.address}")
 
     async def _async_poll(self, _now=None) -> None:
         try:
-            await self._device.update()
+            await self._device.poll()
         except BLEAK_RETRY_EXCEPTIONS as err:
             _LOGGER.debug("Polling %s failed: %s", self._device.name, err)
         self.async_write_ha_state()
