@@ -56,6 +56,8 @@ class MeRGBWDevice:
         self._latest: dict[int, bytes] = {}
         self._idle_timer: asyncio.TimerHandle | None = None
         self._idle_task: asyncio.Task | None = None
+        self._reconnect_task: asyncio.Task | None = None
+        self._closing = False
         self.state = LightState()
 
     # ----------------------------------------------------------------- public
@@ -100,9 +102,39 @@ class MeRGBWDevice:
         await self._send(protocol.brightness(self.profile, percent))
 
     async def stop(self) -> None:
+        self._closing = True
         self._cancel_idle_timer()
+        if self._reconnect_task is not None:
+            self._reconnect_task.cancel()
         async with self._lock:
             await self._disconnect()
+
+    def start_keepalive(self) -> None:
+        """Connect in the background and keep reconnecting when the link drops.
+
+        Only used when the connection is kept open (idle timeout 0). Commands
+        then find an already open connection instead of having to connect,
+        which is the slow and unreliable part through proxies.
+        """
+        if self._idle_timeout > 0 or self._closing:
+            return
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = asyncio.get_running_loop().create_task(self._reconnect_loop())
+
+    async def _reconnect_loop(self) -> None:
+        for delay in (0, 2, 5, 10, 30, *([60] * 1000)):
+            await asyncio.sleep(delay)
+            if self._closing:
+                return
+            async with self._lock:
+                if self.is_connected:
+                    return
+                try:
+                    await self._connect()
+                    return
+                except (*BLEAK_RETRY_EXCEPTIONS, TimeoutError) as err:
+                    _LOGGER.debug("%s: background connect failed, retry in a bit: %s", self.name, err)
+                    await self._disconnect()
 
     # --------------------------------------------------------------- internal
 
@@ -132,6 +164,7 @@ class MeRGBWDevice:
             except (*BLEAK_RETRY_EXCEPTIONS, TimeoutError) as err:
                 _LOGGER.warning("%s: %s", self.name, err)
                 await self._disconnect()
+                self.start_keepalive()
                 raise BleakError(str(err)) from err
 
     async def _connect(self) -> None:
@@ -192,10 +225,13 @@ class MeRGBWDevice:
         if cmd == protocol.CMD_STATUS and fut is not None and not fut.done():
             fut.set_result(payload)
 
-    def _on_disconnected(self, _client) -> None:
+    def _on_disconnected(self, client) -> None:
+        if client is not self._client:
+            return  # an old client we already replaced or dropped
         _LOGGER.debug("%s: disconnected", self.name)
         self._client = None
         self._cancel_idle_timer()
+        self.start_keepalive()
 
     async def _disconnect(self) -> None:
         self._cancel_idle_timer()

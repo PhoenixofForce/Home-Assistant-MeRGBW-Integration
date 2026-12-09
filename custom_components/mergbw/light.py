@@ -64,7 +64,8 @@ class MeRGBWLight(LightEntity):
                 self.hass, self._async_poll, timedelta(minutes=STATUS_POLL_MINUTES)
             )
         )
-        # First status fetch in the background, never during setup.
+        # Connect + first status fetch in the background, never during setup.
+        self._device.start_keepalive()
         self.hass.async_create_background_task(self._async_poll(), f"mergbw poll {self._device.address}")
 
     async def _async_poll(self, _now=None) -> None:
