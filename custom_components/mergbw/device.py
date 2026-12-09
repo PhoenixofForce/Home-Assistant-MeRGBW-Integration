@@ -76,6 +76,12 @@ class MeRGBWDevice:
         self._closing = False
         self._listeners: list[Callable[[], None]] = []
         self.state = LightState()
+        # Whether HA currently receives advertisements (False after HA
+        # reported the device unavailable, True again on the next advert).
+        self.present = True
+        # Log "unreachable" only once, and "reachable again" once after that.
+        self._unreachable_logged = False
+        self.last_error: str | None = None
 
     # ----------------------------------------------------------------- public
 
@@ -99,8 +105,33 @@ class MeRGBWDevice:
         """The device advertised: it is not connected and can be reached."""
         self._ble_device = ble_device
         self._advertised.set()
+        self.set_present(True)
         if not self.is_connected:
             self.start_keepalive()
+
+    def set_present(self, present: bool) -> None:
+        """Called when advertisements stop (HA's unavailable tracking) or resume."""
+        if present != self.present:
+            self.present = present
+            self._notify()
+
+    def diagnostics(self) -> dict:
+        details = self._ble_device.details
+        return {
+            "name": self.name,
+            "profile": self.profile,
+            "idle_timeout": self._idle_timeout,
+            "connected": self.is_connected,
+            "present": self.present,
+            "reconnect_running": self._reconnect_task is not None and not self._reconnect_task.done(),
+            "last_error": self.last_error,
+            "last_advert_source": details.get("source") if isinstance(details, dict) else None,
+            "state": {
+                "is_on": self.state.is_on,
+                "brightness_percent": self.state.brightness,
+                "rgb": self.state.rgb,
+            },
+        }
 
     def add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
         """Called whenever a status notification changed the state."""
@@ -179,7 +210,7 @@ class MeRGBWDevice:
                     await self._connect()
                     break
                 except (*BLEAK_RETRY_EXCEPTIONS, TimeoutError) as err:
-                    _LOGGER.debug("%s: background connect failed: %s", self.name, err)
+                    self._log_unreachable(err)
                     await self._disconnect()
             await asyncio.sleep(next(backoff))
         # Connected: fetch the current state right away.
@@ -187,8 +218,7 @@ class MeRGBWDevice:
             await self.update()
         except (*BLEAK_RETRY_EXCEPTIONS, TimeoutError) as err:
             _LOGGER.debug("%s: status after connect failed: %s", self.name, err)
-        for listener in list(self._listeners):
-            listener()
+        self._notify()
 
     async def _wait_for_advertisement(self, since: float | None) -> None:
         """Wait until the device advertised after ``since`` (monotonic time).
@@ -238,7 +268,7 @@ class MeRGBWDevice:
                 await self._connect()
                 return await self._write(frame, wait_reply)
             except (*BLEAK_RETRY_EXCEPTIONS, TimeoutError) as err:
-                _LOGGER.warning("%s: %s", self.name, err)
+                self._log_unreachable(err)
                 await self._disconnect()
                 self.start_keepalive()
                 raise BleakError(str(err)) from err
@@ -267,6 +297,10 @@ class MeRGBWDevice:
             await client.disconnect()
             raise
         self._client = client
+        self.last_error = None
+        if self._unreachable_logged:
+            _LOGGER.info("%s is reachable again", self.name)
+            self._unreachable_logged = False
         # The app syncs the lamp clock on every connect; do the same.
         await self._write(protocol.time_sync(datetime.now()), wait_reply=False)
 
@@ -324,9 +358,21 @@ class MeRGBWDevice:
         _LOGGER.debug("%s: connection lost", self.name)
         self._client = None
         self._cancel_idle_timer()
+        self._notify()
+        self.start_keepalive()
+
+    def _log_unreachable(self, err: Exception) -> None:
+        """Warn once when the device becomes unreachable, then only debug."""
+        self.last_error = str(err)
+        if self._unreachable_logged:
+            _LOGGER.debug("%s: still unreachable: %s", self.name, err)
+        else:
+            _LOGGER.warning("%s is unreachable: %s", self.name, err)
+            self._unreachable_logged = True
+
+    def _notify(self) -> None:
         for listener in list(self._listeners):
             listener()
-        self.start_keepalive()
 
     async def _disconnect(self) -> None:
         self._conn_id += 1  # ignore the callback of this intentional disconnect

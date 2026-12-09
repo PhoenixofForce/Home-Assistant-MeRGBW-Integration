@@ -87,8 +87,9 @@ class MeRGBWLight(LightEntity):
     def available(self) -> bool:
         # A connected device stops advertising, so "present" alone would mark
         # it unavailable while we hold the connection.
-        return self._device.is_connected or bluetooth.async_address_present(
-            self.hass, self._device.address, connectable=True
+        return self._device.is_connected or (
+            self._device.present
+            and bluetooth.async_address_present(self.hass, self._device.address, connectable=True)
         )
 
     @property
@@ -112,7 +113,7 @@ class MeRGBWLight(LightEntity):
             if (brightness := kwargs.get(ATTR_BRIGHTNESS)) is not None:
                 await self._device.set_brightness(round(brightness * 100 / 255))
         except BLEAK_RETRY_EXCEPTIONS as err:
-            raise HomeAssistantError(f"Could not reach {self._device.name}: {err}") from err
+            raise self._unreachable(err) from err
         finally:
             self.async_write_ha_state()
 
@@ -120,6 +121,13 @@ class MeRGBWLight(LightEntity):
         try:
             await self._device.turn_off()
         except BLEAK_RETRY_EXCEPTIONS as err:
-            raise HomeAssistantError(f"Could not reach {self._device.name}: {err}") from err
+            raise self._unreachable(err) from err
         finally:
             self.async_write_ha_state()
+
+    def _unreachable(self, err: Exception) -> HomeAssistantError:
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="unreachable",
+            translation_placeholders={"name": self._device.name, "error": str(err)},
+        )

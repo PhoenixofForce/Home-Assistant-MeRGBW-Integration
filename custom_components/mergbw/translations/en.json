@@ -27,6 +27,11 @@
       }
     }
   },
+  "exceptions": {
+    "unreachable": {
+      "message": "{name} is not reachable. If the light does not respond to Bluetooth anymore, press its button once to wake it up. Details: {error}"
+    }
+  },
   "selector": {
     "profile": {
       "options": {

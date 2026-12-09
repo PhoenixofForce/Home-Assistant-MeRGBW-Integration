@@ -27,6 +27,11 @@
       }
     }
   },
+  "exceptions": {
+    "unreachable": {
+      "message": "{name} ist nicht erreichbar. Reagiert die Lampe gar nicht mehr auf Bluetooth, drück einmal ihren Knopf, um sie aufzuwecken. Details: {error}"
+    }
+  },
   "selector": {
     "profile": {
       "options": {
