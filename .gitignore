@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+
+# Capture material – contains personal phone data, never commit
+bugreport-*.zip
+*.log
+*.png

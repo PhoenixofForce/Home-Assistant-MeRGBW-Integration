@@ -1,0 +1,37 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Select MeRGBW device",
+        "description": "Recognized MeRGBW devices are marked with 💡. Close the MeRGBW app first – devices only accept one connection.",
+        "data": { "address": "Bluetooth device" }
+      },
+      "configure": {
+        "title": "Set up device",
+        "description": "Address: {address}\nModel: {model} {detected}\n\n✅ = known model, command format chosen automatically. ❓ = unknown: try RGB; if colors are wrong, switch to HSV later via \"Configure\".",
+        "data": { "name": "Name", "profile": "Command format" }
+      }
+    },
+    "abort": {
+      "already_configured": "Device is already configured",
+      "no_devices_found": "No connectable Bluetooth devices found. Is a Bluetooth proxy with active connections in range?"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "MeRGBW options",
+        "data": { "profile": "Command format" }
+      }
+    }
+  },
+  "selector": {
+    "profile": {
+      "options": {
+        "rgb": "RGB (e.g. LT-06 Sunset lights)",
+        "hsv": "HSV (e.g. TG201A LED strips)"
+      }
+    }
+  }
+}

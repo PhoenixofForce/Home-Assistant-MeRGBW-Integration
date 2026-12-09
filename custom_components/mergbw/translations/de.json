@@ -1,0 +1,37 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "MeRGBW-Gerät auswählen",
+        "description": "Erkannte MeRGBW-Geräte sind mit 💡 markiert. Schließe vorher die MeRGBW-App – die Geräte erlauben nur eine Verbindung.",
+        "data": { "address": "Bluetooth-Gerät" }
+      },
+      "configure": {
+        "title": "Gerät einrichten",
+        "description": "Adresse: {address}\nModell: {model} {detected}\n\n✅ = Modell bekannt, Befehlsformat automatisch gewählt. ❓ = unbekannt: Probier RGB; wenn Farben falsch sind, stell später unter „Konfigurieren“ auf HSV um.",
+        "data": { "name": "Name", "profile": "Befehlsformat" }
+      }
+    },
+    "abort": {
+      "already_configured": "Gerät ist bereits eingerichtet",
+      "no_devices_found": "Keine verbindbaren Bluetooth-Geräte gefunden. Ist ein Bluetooth-Proxy mit aktiven Verbindungen in Reichweite?"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "MeRGBW-Optionen",
+        "data": { "profile": "Befehlsformat" }
+      }
+    }
+  },
+  "selector": {
+    "profile": {
+      "options": {
+        "rgb": "RGB (z. B. LT-06 Sunset Lights)",
+        "hsv": "HSV (z. B. TG201A LED-Strips)"
+      }
+    }
+  }
+}
