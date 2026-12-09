@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -58,6 +59,7 @@ class MeRGBWDevice:
         self._idle_task: asyncio.Task | None = None
         self._reconnect_task: asyncio.Task | None = None
         self._closing = False
+        self._listeners: list[Callable[[], None]] = []
         self.state = LightState()
 
     # ----------------------------------------------------------------- public
@@ -74,15 +76,21 @@ class MeRGBWDevice:
     def is_connected(self) -> bool:
         return self._client is not None and self._client.is_connected
 
+    @property
+    def keeps_connection(self) -> bool:
+        return self._idle_timeout == 0
+
     def set_ble_device(self, ble_device: BLEDevice) -> None:
         self._ble_device = ble_device
 
+    def add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Called whenever a status notification changed the state."""
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
+
     async def update(self) -> None:
-        reply = await self._send(protocol.status_query(), wait_reply=True)
-        if reply is not None and (status := protocol.parse_status(self.profile, reply)):
-            self.state.is_on = status.is_on
-            if status.brightness is not None:
-                self.state.brightness = status.brightness
+        # The reply is applied to self.state in _on_notify.
+        await self._send(protocol.status_query(), wait_reply=True)
 
     async def turn_on(self) -> None:
         await self._send(protocol.power(True))
@@ -221,9 +229,24 @@ class MeRGBWDevice:
         if parsed is None:
             return
         cmd, payload = parsed
+        if cmd != protocol.CMD_STATUS:
+            return
         fut = self._status_future
-        if cmd == protocol.CMD_STATUS and fut is not None and not fut.done():
+        if fut is not None and not fut.done():
             fut.set_result(payload)
+        else:
+            # Unsolicited status, e.g. after the button on the device was pressed.
+            _LOGGER.debug("%s: unsolicited status", self.name)
+        if status := protocol.parse_status(self.profile, payload):
+            changed = status.is_on != self.state.is_on or (
+                status.brightness is not None and status.brightness != self.state.brightness
+            )
+            self.state.is_on = status.is_on
+            if status.brightness is not None:
+                self.state.brightness = status.brightness
+            if changed:
+                for listener in list(self._listeners):
+                    listener()
 
     def _on_disconnected(self, client) -> None:
         if client is not self._client:

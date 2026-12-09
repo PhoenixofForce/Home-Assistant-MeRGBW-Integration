@@ -22,7 +22,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 
 from . import MeRGBWConfigEntry
-from .const import CONF_MODEL, DOMAIN, STATUS_POLL_MINUTES
+from .const import CONF_MODEL, DOMAIN, STATUS_POLL_CONNECTED_SECONDS, STATUS_POLL_MINUTES
 from .device import MeRGBWDevice
 
 _LOGGER = logging.getLogger(__name__)
@@ -59,11 +59,17 @@ class MeRGBWLight(LightEntity):
         )
 
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(
-            async_track_time_interval(
-                self.hass, self._async_poll, timedelta(minutes=STATUS_POLL_MINUTES)
-            )
+        # Status changes reported by the device (poll replies or pushes).
+        self.async_on_remove(self._device.add_listener(self.async_write_ha_state))
+        # With an open connection a status query is cheap, so poll often to
+        # catch changes made with the button/remote. Otherwise poll rarely,
+        # because every poll has to open a connection.
+        interval = (
+            timedelta(seconds=STATUS_POLL_CONNECTED_SECONDS)
+            if self._device.keeps_connection
+            else timedelta(minutes=STATUS_POLL_MINUTES)
         )
+        self.async_on_remove(async_track_time_interval(self.hass, self._async_poll, interval))
         # Connect + first status fetch in the background, never during setup.
         self._device.start_keepalive()
         self.hass.async_create_background_task(self._async_poll(), f"mergbw poll {self._device.address}")
