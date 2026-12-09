@@ -19,16 +19,15 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 
 from . import MeRGBWConfigEntry
-from .const import CONF_MODEL, DOMAIN
+from .const import CONF_MODEL, DOMAIN, STATUS_POLL_MINUTES
 from .device import MeRGBWDevice
 
 _LOGGER = logging.getLogger(__name__)
 
-# Each poll opens a BLE connection, so keep it rare.
-SCAN_INTERVAL = timedelta(minutes=5)
-PARALLEL_UPDATES = 1
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
@@ -44,6 +43,9 @@ class MeRGBWLight(LightEntity):
     _attr_name = None
     _attr_supported_color_modes = {ColorMode.RGB}
     _attr_color_mode = ColorMode.RGB
+    # We poll ourselves: HA's built-in polling would also refresh after every
+    # command, doubling BLE traffic while e.g. dragging the color wheel.
+    _attr_should_poll = False
 
     def __init__(self, device: MeRGBWDevice, title: str, model: str | None) -> None:
         self._device = device
@@ -57,12 +59,28 @@ class MeRGBWLight(LightEntity):
         )
 
     async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            async_track_time_interval(
+                self.hass, self._async_poll, timedelta(minutes=STATUS_POLL_MINUTES)
+            )
+        )
         # First status fetch in the background, never during setup.
-        self.async_schedule_update_ha_state(force_refresh=True)
+        self.hass.async_create_background_task(self._async_poll(), f"mergbw poll {self._device.address}")
+
+    async def _async_poll(self, _now=None) -> None:
+        try:
+            await self._device.update()
+        except BLEAK_RETRY_EXCEPTIONS as err:
+            _LOGGER.debug("Polling %s failed: %s", self._device.name, err)
+        self.async_write_ha_state()
 
     @property
     def available(self) -> bool:
-        return bluetooth.async_address_present(self.hass, self._device.address, connectable=True)
+        # A connected device stops advertising, so "present" alone would mark
+        # it unavailable while we hold the connection.
+        return self._device.is_connected or bluetooth.async_address_present(
+            self.hass, self._device.address, connectable=True
+        )
 
     @property
     def is_on(self) -> bool:
@@ -86,17 +104,13 @@ class MeRGBWLight(LightEntity):
                 await self._device.set_brightness(round(brightness * 100 / 255))
         except BLEAK_RETRY_EXCEPTIONS as err:
             raise HomeAssistantError(f"Could not reach {self._device.name}: {err}") from err
-        self.async_write_ha_state()
+        finally:
+            self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         try:
             await self._device.turn_off()
         except BLEAK_RETRY_EXCEPTIONS as err:
             raise HomeAssistantError(f"Could not reach {self._device.name}: {err}") from err
-        self.async_write_ha_state()
-
-    async def async_update(self) -> None:
-        try:
-            await self._device.update()
-        except BLEAK_RETRY_EXCEPTIONS as err:
-            _LOGGER.debug("Polling %s failed: %s", self._device.name, err)
+        finally:
+            self.async_write_ha_state()

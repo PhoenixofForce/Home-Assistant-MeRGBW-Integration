@@ -19,13 +19,16 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_ADDRESS, CONF_NAME
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
 )
 
-from . import get_profile
-from .const import CONF_MODEL, CONF_PROFILE, DOMAIN, SERVICE_UUID
+from . import get_idle_timeout, get_profile
+from .const import CONF_IDLE_TIMEOUT, CONF_MODEL, CONF_PROFILE, DOMAIN, SERVICE_UUID
 from .protocol import (
     PROFILE_RGB,
     PROFILES,
@@ -153,6 +156,19 @@ class MeRGBWOptionsFlow(OptionsFlow):
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
-                {vol.Required(CONF_PROFILE, default=get_profile(self.config_entry)): PROFILE_SELECTOR}
+                {
+                    vol.Required(CONF_PROFILE, default=get_profile(self.config_entry)): PROFILE_SELECTOR,
+                    vol.Required(
+                        CONF_IDLE_TIMEOUT, default=get_idle_timeout(self.config_entry)
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=0,
+                            max=3600,
+                            step=1,
+                            mode=NumberSelectorMode.BOX,
+                            unit_of_measurement="s",
+                        )
+                    ),
+                }
             ),
         )

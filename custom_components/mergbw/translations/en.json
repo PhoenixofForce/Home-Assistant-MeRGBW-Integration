@@ -22,7 +22,8 @@
     "step": {
       "init": {
         "title": "MeRGBW options",
-        "data": { "profile": "Command format" }
+        "description": "Disconnect after: 0 = keep the connection open (recommended, fastest response). A value > 0 disconnects after that many seconds without commands – needed if you also want to use the MeRGBW app.",
+        "data": { "profile": "Command format", "idle_timeout": "Disconnect after (seconds)" }
       }
     }
   },

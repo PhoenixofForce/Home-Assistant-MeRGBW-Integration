@@ -10,7 +10,7 @@ from homeassistant.const import CONF_ADDRESS, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 
-from .const import CONF_PROFILE
+from .const import CONF_IDLE_TIMEOUT, CONF_PROFILE, DEFAULT_IDLE_TIMEOUT
 from .device import MeRGBWDevice
 from .protocol import PROFILE_RGB
 
@@ -26,13 +26,17 @@ def get_profile(entry: ConfigEntry) -> str:
     return entry.options.get(CONF_PROFILE, entry.data.get(CONF_PROFILE, PROFILE_RGB))
 
 
+def get_idle_timeout(entry: ConfigEntry) -> int:
+    return int(entry.options.get(CONF_IDLE_TIMEOUT, DEFAULT_IDLE_TIMEOUT))
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: MeRGBWConfigEntry) -> bool:
     address: str = entry.data[CONF_ADDRESS]
     ble_device = bluetooth.async_ble_device_from_address(hass, address.upper(), connectable=True)
     if ble_device is None:
         raise ConfigEntryNotReady(f"MeRGBW device {address} not found (no connectable proxy in range?)")
 
-    device = MeRGBWDevice(ble_device, get_profile(entry))
+    device = MeRGBWDevice(ble_device, get_profile(entry), get_idle_timeout(entry))
 
     @callback
     def _async_update_ble(

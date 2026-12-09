@@ -22,7 +22,8 @@
     "step": {
       "init": {
         "title": "MeRGBW-Optionen",
-        "data": { "profile": "Befehlsformat" }
+        "description": "Verbindung trennen nach: 0 = Verbindung dauerhaft halten (empfohlen, schnellste Reaktion). Ein Wert > 0 trennt nach so vielen Sekunden ohne Befehl – nötig, wenn du parallel die MeRGBW-App nutzen willst.",
+        "data": { "profile": "Befehlsformat", "idle_timeout": "Verbindung trennen nach (Sekunden)" }
       }
     }
   },

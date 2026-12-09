@@ -18,13 +18,17 @@ from bleak_retry_connector import (
 from . import protocol
 from .const import (
     CONNECT_ATTEMPTS,
-    IDLE_DISCONNECT_SECONDS,
     NOTIFY_CHAR_UUID,
-    REPLY_TIMEOUT_SECONDS,
+    STATUS_TIMEOUT_SECONDS,
     WRITE_CHAR_UUID,
+    WRITE_TIMEOUT_SECONDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Commands where only the most recent value matters (e.g. dragging the
+# color wheel). Older queued frames of the same command are dropped.
+_LATEST_WINS = {protocol.CMD_COLOR, protocol.CMD_BRIGHTNESS}
 
 
 @dataclass
@@ -35,14 +39,21 @@ class LightState:
 
 
 class MeRGBWDevice:
-    """One MeRGBW light. Connects on demand and disconnects when idle."""
+    """One MeRGBW light.
 
-    def __init__(self, ble_device: BLEDevice, profile: str) -> None:
+    Commands are written without waiting for the device's reply; only the
+    status query waits for an answer. The connection is kept open and closed
+    after ``idle_timeout`` seconds without traffic (0 = keep forever).
+    """
+
+    def __init__(self, ble_device: BLEDevice, profile: str, idle_timeout: int) -> None:
         self._ble_device = ble_device
         self.profile = profile
+        self._idle_timeout = idle_timeout
         self._client: BleakClientWithServiceCache | None = None
         self._lock = asyncio.Lock()
-        self._pending: dict[int, asyncio.Future[bytes]] = {}
+        self._status_future: asyncio.Future[bytes] | None = None
+        self._latest: dict[int, bytes] = {}
         self._idle_timer: asyncio.TimerHandle | None = None
         self._idle_task: asyncio.Task | None = None
         self.state = LightState()
@@ -57,11 +68,15 @@ class MeRGBWDevice:
     def name(self) -> str:
         return self._ble_device.name or self._ble_device.address
 
+    @property
+    def is_connected(self) -> bool:
+        return self._client is not None and self._client.is_connected
+
     def set_ble_device(self, ble_device: BLEDevice) -> None:
         self._ble_device = ble_device
 
     async def update(self) -> None:
-        reply = await self._send(protocol.status_query())
+        reply = await self._send(protocol.status_query(), wait_reply=True)
         if reply is not None and (status := protocol.parse_status(self.profile, reply)):
             self.state.is_on = status.is_on
             if status.brightness is not None:
@@ -76,13 +91,13 @@ class MeRGBWDevice:
         self.state.is_on = False
 
     async def set_rgb(self, red: int, green: int, blue: int) -> None:
-        await self._send(protocol.color(self.profile, red, green, blue))
         self.state.rgb = (red, green, blue)
+        await self._send(protocol.color(self.profile, red, green, blue))
 
     async def set_brightness(self, percent: int) -> None:
         percent = max(1, min(100, percent))
-        await self._send(protocol.brightness(self.profile, percent))
         self.state.brightness = percent
+        await self._send(protocol.brightness(self.profile, percent))
 
     async def stop(self) -> None:
         self._cancel_idle_timer()
@@ -91,38 +106,38 @@ class MeRGBWDevice:
 
     # --------------------------------------------------------------- internal
 
-    async def _send(self, frame: bytes) -> bytes | None:
-        """Send a frame and return the reply payload.
+    async def _send(self, frame: bytes, wait_reply: bool = False) -> bytes | None:
+        """Write a frame; for status queries also wait for the reply.
 
         A fresh connection gets no extra retry (establish_connection already
-        retries). Only a write on a reused, possibly stale connection is
-        retried once with a new connection.
+        retries). A write on a reused, possibly stale connection is retried
+        once with a new connection.
         """
+        cmd = frame[1]
+        if cmd in _LATEST_WINS:
+            self._latest[cmd] = frame
         async with self._lock:
-            if self._client is not None and self._client.is_connected:
-                self._reset_idle_timer()
+            if cmd in _LATEST_WINS and self._latest.get(cmd) is not frame:
+                _LOGGER.debug("%s: skip outdated %s", self.name, frame.hex(" "))
+                return None
+            if self.is_connected:
                 try:
-                    return await self._exchange(frame)
-                except BLEAK_RETRY_EXCEPTIONS as err:
+                    return await self._write(frame, wait_reply)
+                except (*BLEAK_RETRY_EXCEPTIONS, TimeoutError) as err:
                     _LOGGER.debug("%s: write on existing connection failed: %s", self.name, err)
                     await self._disconnect()
             try:
                 await self._connect()
-                return await self._exchange(frame)
-            except BLEAK_RETRY_EXCEPTIONS as err:
+                return await self._write(frame, wait_reply)
+            except (*BLEAK_RETRY_EXCEPTIONS, TimeoutError) as err:
                 _LOGGER.warning("%s: %s", self.name, err)
                 await self._disconnect()
-                raise
+                raise BleakError(str(err)) from err
 
     async def _connect(self) -> None:
         details = self._ble_device.details
         source = details.get("source") if isinstance(details, dict) else None
-        _LOGGER.debug(
-            "%s: connecting via %s (address %s)",
-            self.name,
-            source or "local adapter",
-            self._ble_device.address,
-        )
+        _LOGGER.debug("%s: connecting (last advertisement via %s)", self.name, source or "local adapter")
         started = asyncio.get_running_loop().time()
         client = await establish_connection(
             BleakClientWithServiceCache,
@@ -132,34 +147,40 @@ class MeRGBWDevice:
             max_attempts=CONNECT_ATTEMPTS,
             ble_device_callback=lambda: self._ble_device,
         )
-        _LOGGER.debug(
-            "%s: connected in %.1fs", self.name, asyncio.get_running_loop().time() - started
-        )
+        _LOGGER.debug("%s: connected in %.1fs", self.name, asyncio.get_running_loop().time() - started)
         try:
-            await client.start_notify(NOTIFY_CHAR_UUID, self._on_notify)
-        except BleakError:
+            await asyncio.wait_for(
+                client.start_notify(NOTIFY_CHAR_UUID, self._on_notify), WRITE_TIMEOUT_SECONDS
+            )
+        except (BleakError, TimeoutError):
             await client.disconnect()
             raise
         self._client = client
-        self._reset_idle_timer()
         # The app syncs the lamp clock on every connect; do the same.
-        await self._exchange(protocol.time_sync(datetime.now()))
+        await self._write(protocol.time_sync(datetime.now()), wait_reply=False)
 
-    async def _exchange(self, frame: bytes) -> bytes | None:
+    async def _write(self, frame: bytes, wait_reply: bool) -> bytes | None:
         assert self._client is not None
-        cmd = frame[1]
+        self._reset_idle_timer()
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future[bytes] = loop.create_future()
-        self._pending[cmd] = fut
+        if wait_reply:
+            self._status_future = loop.create_future()
         try:
             _LOGGER.debug("%s: TX %s", self.name, frame.hex(" "))
-            await self._client.write_gatt_char(WRITE_CHAR_UUID, frame, response=False)
-            return await asyncio.wait_for(fut, REPLY_TIMEOUT_SECONDS)
-        except TimeoutError:
-            _LOGGER.debug("%s: no reply for cmd 0x%02x", self.name, cmd)
-            return None
+            await asyncio.wait_for(
+                self._client.write_gatt_char(WRITE_CHAR_UUID, frame, response=False),
+                WRITE_TIMEOUT_SECONDS,
+            )
+            if not wait_reply:
+                return None
+            try:
+                return await asyncio.wait_for(self._status_future, STATUS_TIMEOUT_SECONDS)
+            except TimeoutError:
+                _LOGGER.debug("%s: no status reply", self.name)
+                return None
         finally:
-            self._pending.pop(cmd, None)
+            if wait_reply:
+                self._status_future = None
 
     def _on_notify(self, _char, data: bytearray) -> None:
         _LOGGER.debug("%s: RX %s", self.name, bytes(data).hex(" "))
@@ -167,7 +188,8 @@ class MeRGBWDevice:
         if parsed is None:
             return
         cmd, payload = parsed
-        if (fut := self._pending.get(cmd)) and not fut.done():
+        fut = self._status_future
+        if cmd == protocol.CMD_STATUS and fut is not None and not fut.done():
             fut.set_result(payload)
 
     def _on_disconnected(self, _client) -> None:
@@ -176,17 +198,19 @@ class MeRGBWDevice:
         self._cancel_idle_timer()
 
     async def _disconnect(self) -> None:
+        self._cancel_idle_timer()
         client, self._client = self._client, None
         if client is not None:
             try:
-                await client.disconnect()
-            except BleakError as err:
+                await asyncio.wait_for(client.disconnect(), WRITE_TIMEOUT_SECONDS)
+            except (BleakError, TimeoutError) as err:
                 _LOGGER.debug("%s: disconnect failed: %s", self.name, err)
 
     def _reset_idle_timer(self) -> None:
         self._cancel_idle_timer()
-        loop = asyncio.get_running_loop()
-        self._idle_timer = loop.call_later(IDLE_DISCONNECT_SECONDS, self._on_idle)
+        if self._idle_timeout > 0:
+            loop = asyncio.get_running_loop()
+            self._idle_timer = loop.call_later(self._idle_timeout, self._on_idle)
 
     def _cancel_idle_timer(self) -> None:
         if self._idle_timer is not None:
