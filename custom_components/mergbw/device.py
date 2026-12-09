@@ -17,6 +17,7 @@ from bleak_retry_connector import (
 
 from . import protocol
 from .const import (
+    CONNECT_ATTEMPTS,
     IDLE_DISCONNECT_SECONDS,
     NOTIFY_CHAR_UUID,
     REPLY_TIMEOUT_SECONDS,
@@ -91,30 +92,48 @@ class MeRGBWDevice:
     # --------------------------------------------------------------- internal
 
     async def _send(self, frame: bytes) -> bytes | None:
-        """Send a frame (one reconnect retry) and return the reply payload."""
+        """Send a frame and return the reply payload.
+
+        A fresh connection gets no extra retry (establish_connection already
+        retries). Only a write on a reused, possibly stale connection is
+        retried once with a new connection.
+        """
         async with self._lock:
-            for attempt in (1, 2):
+            if self._client is not None and self._client.is_connected:
+                self._reset_idle_timer()
                 try:
-                    await self._ensure_connected()
                     return await self._exchange(frame)
                 except BLEAK_RETRY_EXCEPTIONS as err:
-                    _LOGGER.debug("%s: send failed (attempt %s): %s", self.name, attempt, err)
+                    _LOGGER.debug("%s: write on existing connection failed: %s", self.name, err)
                     await self._disconnect()
-                    if attempt == 2:
-                        raise
-            return None
+            try:
+                await self._connect()
+                return await self._exchange(frame)
+            except BLEAK_RETRY_EXCEPTIONS as err:
+                _LOGGER.warning("%s: %s", self.name, err)
+                await self._disconnect()
+                raise
 
-    async def _ensure_connected(self) -> None:
-        if self._client is not None and self._client.is_connected:
-            self._reset_idle_timer()
-            return
-        _LOGGER.debug("%s: connecting", self.name)
+    async def _connect(self) -> None:
+        details = self._ble_device.details
+        source = details.get("source") if isinstance(details, dict) else None
+        _LOGGER.debug(
+            "%s: connecting via %s (address %s)",
+            self.name,
+            source or "local adapter",
+            self._ble_device.address,
+        )
+        started = asyncio.get_running_loop().time()
         client = await establish_connection(
             BleakClientWithServiceCache,
             self._ble_device,
             self.name,
             disconnected_callback=self._on_disconnected,
+            max_attempts=CONNECT_ATTEMPTS,
             ble_device_callback=lambda: self._ble_device,
+        )
+        _LOGGER.debug(
+            "%s: connected in %.1fs", self.name, asyncio.get_running_loop().time() - started
         )
         try:
             await client.start_notify(NOTIFY_CHAR_UUID, self._on_notify)

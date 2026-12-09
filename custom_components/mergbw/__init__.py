@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import logging
 
-from bleak_retry_connector import BLEAK_RETRY_EXCEPTIONS
-
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, Platform
@@ -53,13 +51,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: MeRGBWConfigEntry) -> bo
     )
     entry.async_on_unload(entry.add_update_listener(_async_reload))
 
-    try:
-        await device.update()
-    except BLEAK_RETRY_EXCEPTIONS as err:
-        # Reachable via advertisements but busy (e.g. app connected);
-        # set up anyway, state is fetched on the next poll.
-        _LOGGER.warning("Initial status of %s failed: %s", address, err)
-
+    # No BLE connection here: connecting can take a long time and must not
+    # block Home Assistant startup. The light entity polls in the background.
     entry.runtime_data = device
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True

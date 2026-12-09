@@ -13,3 +13,4 @@ CONF_MODEL = "model"
 # (and other proxy clients) can still connect to the device.
 IDLE_DISCONNECT_SECONDS = 30
 REPLY_TIMEOUT_SECONDS = 3
+CONNECT_ATTEMPTS = 2

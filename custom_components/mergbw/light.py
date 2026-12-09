@@ -56,6 +56,10 @@ class MeRGBWLight(LightEntity):
             model=model,
         )
 
+    async def async_added_to_hass(self) -> None:
+        # First status fetch in the background, never during setup.
+        self.async_schedule_update_ha_state(force_refresh=True)
+
     @property
     def available(self) -> bool:
         return bluetooth.async_address_present(self.hass, self._device.address, connectable=True)
